@@ -112,8 +112,9 @@ int main(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
+    const char *sock_env = getenv("C_AGENT_SANDBOX_SOCK");
     c_agent_sandbox_cfg_t cfg = {
-        .socket_path = "/run/c-agent-sandboxd/sock",
+        .socket_path = (sock_env && sock_env[0] != '\0') ? sock_env : "/run/c-agent-sandboxd/sock",
         .max_output_bytes = 1024u * 1024u,
         .timeout_ms = 5000u,
     };
