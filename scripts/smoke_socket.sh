@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN_PATH="${1:-${PREFIX:-/usr/local}/bin/c-agent-sandboxd}"
+if [ ! -x "$BIN_PATH" ] && [ -x "./build/c-agent-sandboxd" ]; then
+  BIN_PATH="./build/c-agent-sandboxd"
+fi
+
+if [ ! -x "$BIN_PATH" ]; then
+  echo "smoke_socket: binary not found: $BIN_PATH" >&2
+  exit 1
+fi
+
+tmp_dir="${TMPDIR:-/tmp}"
+mkdir -p "$tmp_dir"
+sock_path="$tmp_dir/c-agent-sandboxd-smoke-$$.sock"
+log_path="$tmp_dir/c-agent-sandboxd-smoke-$$.log"
+pid=""
+
+cleanup() {
+  local rc=$?
+  if [ -n "$pid" ]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -f "$sock_path" "$log_path"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+C_AGENT_SANDBOX_SOCK="$sock_path" "$BIN_PATH" >"$log_path" 2>&1 &
+pid=$!
+
+ready=0
+for _ in $(seq 1 50); do
+  if [ -S "$sock_path" ]; then
+    ready=1
+    break
+  fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    cat "$log_path" >&2 || true
+    exit 1
+  fi
+  sleep 0.05
+done
+
+if [ "$ready" -ne 1 ]; then
+  echo "smoke_socket: socket did not appear: $sock_path" >&2
+  cat "$log_path" >&2 || true
+  exit 1
+fi
+
+python3 - "$sock_path" <<'PY'
+import socket
+import sys
+import time
+
+sock_path = sys.argv[1]
+
+def send_cmd(payload: bytes, timeout: float = 3.0) -> bytes:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(sock_path)
+        s.sendall(payload)
+        chunks = []
+        while True:
+            data = s.recv(64)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+# 1. Sequential valid & invalid clients
+for i in range(10):
+    resp = send_cmd(b"ping\n")
+    assert resp == b"pong\n", f"iter {i} unexpected pong: {resp!r}"
+
+bad = send_cmd(b"noop\n")
+assert bad == b"err\n", f"unexpected err: {bad!r}"
+
+# 2. Half-open client: partial write without newline, then abrupt close
+s_half = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s_half.settimeout(3.0)
+s_half.connect(sock_path)
+s_half.sendall(b"pi")
+time.sleep(0.1)
+s_half.close()
+
+# 3. Half-open client left idle until server SO_RCVTIMEO (2s) fires
+s_idle = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s_idle.settimeout(3.5)
+s_idle.connect(sock_path)
+s_idle.sendall(b"ping_no_nl")
+t0 = time.monotonic()
+idle_resp = b""
+try:
+    while True:
+        chunk = s_idle.recv(64)
+        if not chunk:
+            break
+        idle_resp += chunk
+except socket.timeout:
+    pass
+finally:
+    s_idle.close()
+elapsed = time.monotonic() - t0
+assert elapsed >= 1.5, f"expected recv timeout (~2s), got {elapsed:.2f}s"
+
+# 4. Daemon still responsive after both half-open cases
+after = send_cmd(b"ping\n")
+assert after == b"pong\n", f"post-half-open ping failed: {after!r}"
+
+print(f"smoke_socket ok: sequential=10, half-open timeout={elapsed:.2f}s")
+PY
+
+kill -TERM "$pid"
+wait "$pid"
+pid=""
+grep -q "c-agent-sandboxd stopped cleanly" "$log_path"
