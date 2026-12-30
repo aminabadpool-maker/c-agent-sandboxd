@@ -60,7 +60,10 @@ restore_previous() {
     exit 1
   fi
 
-  echo "rolling back to runtime=${PREV_RUNTIME_REV:-unknown} sandboxd=${PREV_SANDBOXD_REV:-unknown}"
+  local rt_rev sb_rev
+  rt_rev="${PREV_RUNTIME_REV:-${RUNTIME_REV_CUR:-unknown}}"
+  sb_rev="${PREV_SANDBOXD_REV:-${SANDBOXD_REV_CUR:-unknown}}"
+  echo "rolling back to runtime=${rt_rev} sandboxd=${sb_rev} (deployed_at=${DEPLOYED_AT:-unknown})"
   run_priv install -d "$(dirname "$BIN_DEST")"
   run_priv install -m 0755 "$PREV_BIN" "$BIN_DEST"
 
