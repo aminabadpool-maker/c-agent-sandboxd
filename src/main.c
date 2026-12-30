@@ -136,16 +136,52 @@ static void write_all(int fd, const char *buf, size_t len) {
     }
 }
 
+#ifndef C_AGENT_DEFAULT_TOOL_PREFIX
+#define C_AGENT_DEFAULT_TOOL_PREFIX "/usr"
+#endif
+
+static int pick_tool_path(const char *prefix, const char *tool, char *out, size_t out_sz) {
+    if (!prefix || prefix[0] == '\0') {
+        return 0;
+    }
+    int n = snprintf(out, out_sz, "%s/bin/%s", prefix, tool);
+    if (n <= 0 || (size_t)n >= out_sz) {
+        return 0;
+    }
+    return access(out, X_OK) == 0;
+}
+
 static const char *resolve_allowed_tool(const char *name) {
-    if (strcmp(name, "echo") == 0) {
-        return "/bin/echo";
+    static char resolved[512];
+
+    if (strcmp(name, "echo") != 0 &&
+        strcmp(name, "pwd") != 0 &&
+        strcmp(name, "uname") != 0) {
+        return NULL;
     }
-    if (strcmp(name, "pwd") == 0) {
-        return "/bin/pwd";
+
+    const char *env_prefix = getenv("C_AGENT_TOOL_PREFIX");
+    if (pick_tool_path(env_prefix, name, resolved, sizeof(resolved))) {
+        return resolved;
     }
-    if (strcmp(name, "uname") == 0) {
-        return "/bin/uname";
+
+    if (pick_tool_path(C_AGENT_DEFAULT_TOOL_PREFIX, name, resolved, sizeof(resolved))) {
+        return resolved;
     }
+
+    const char *sys_prefix = getenv("PREFIX");
+    if (pick_tool_path(sys_prefix, name, resolved, sizeof(resolved))) {
+        return resolved;
+    }
+
+    if (pick_tool_path("/usr", name, resolved, sizeof(resolved))) {
+        return resolved;
+    }
+
+    if (pick_tool_path("", name, resolved, sizeof(resolved))) {
+        return resolved;
+    }
+
     return NULL;
 }
 
