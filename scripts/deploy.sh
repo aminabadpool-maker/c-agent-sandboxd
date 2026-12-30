@@ -7,6 +7,7 @@ PREFIX="${PREFIX:-/usr/local}"
 SYSTEMDDIR="${SYSTEMDDIR:-/etc/systemd/system}"
 STATE_DIR="${STATE_DIR:-/var/lib/c-agent-sandboxd}"
 SERVICE_NAME="${SERVICE_NAME:-c-agent-sandboxd.service}"
+RUN_HEAVY_STRESS="${RUN_HEAVY_STRESS:-0}"
 
 BIN_DEST="$PREFIX/bin/c-agent-sandboxd"
 UNIT_DEST="$SYSTEMDDIR/$SERVICE_NAME"
@@ -106,6 +107,7 @@ pkg-config --modversion c-agent-runtime >/dev/null
 make -C "$SANDBOXD_DIR" -s clean
 make -C "$SANDBOXD_DIR" -s test
 make -C "$SANDBOXD_DIR" -s
+make -C "$SANDBOXD_DIR" -s smoke
 
 run_priv install -d "$REL_DIR" "$STATE_DIR"
 PREV_BIN=""
@@ -145,6 +147,43 @@ on_deploy_err() {
 }
 trap on_deploy_err ERR
 
+if [ "${RUN_HEAVY_STRESS:-0}" -eq 1 ]; then
+  tmp_dir="${TMPDIR:-/tmp}"
+  stress_bin="$tmp_dir/heavy_stress_$$"
+  sock="$tmp_dir/deploy-heavy-$$.sock"
+  log="$tmp_dir/deploy-heavy-$$.log"
+  pfx="$tmp_dir/deploy-pfx-$$"
+  to_sock="$tmp_dir/deploy-to-$$.sock"
+  to_log="$tmp_dir/deploy-to-$$.log"
+  dpid=""
+  tpid=""
+  cleanup_stress() {
+    [ -n "$tpid" ] && kill -TERM "$tpid" 2>/dev/null || true
+    [ -n "$tpid" ] && wait "$tpid" 2>/dev/null || true
+    [ -n "$dpid" ] && kill -TERM "$dpid" 2>/dev/null || true
+    [ -n "$dpid" ] && wait "$dpid" 2>/dev/null || true
+    rm -rf "$stress_bin" "$sock" "$log" "$pfx" "$to_sock" "$to_log"
+  }
+  cc -std=c11 -O2 -pthread -Wall -Wextra -Werror "$SANDBOXD_DIR/tests/heavy_stress.c" -o "$stress_bin"
+  mkdir -p "$pfx/bin"
+  cat > "$pfx/bin/pwd" <<'P'
+#!/usr/bin/env sh
+sleep 4
+P
+  chmod +x "$pfx/bin/pwd"
+  C_AGENT_SANDBOX_SOCK="$sock" C_AGENT_TIMEOUT_MS=3000 "$SANDBOXD_DIR/build/c-agent-sandboxd" >"$log" 2>&1 &
+  dpid=$!
+  for _ in $(seq 1 60); do [ -S "$sock" ] && break; sleep 0.05; done
+  C_AGENT_SANDBOX_SOCK="$to_sock" C_AGENT_TOOL_PREFIX="$pfx" C_AGENT_TIMEOUT_MS=250 "$SANDBOXD_DIR/build/c-agent-sandboxd" >"$to_log" 2>&1 &
+  tpid=$!
+  for _ in $(seq 1 60); do [ -S "$to_sock" ] && break; sleep 0.05; done
+  "$stress_bin" "$sock" "$to_sock"
+  kill -TERM "$tpid"; wait "$tpid"; tpid=""
+  kill -TERM "$dpid"; wait "$dpid"; dpid=""
+  grep -q "c-agent-sandboxd stopped cleanly" "$log"
+  grep -q "c-agent-sandboxd stopped cleanly" "$to_log"
+  cleanup_stress
+fi
 run_priv make -C "$SANDBOXD_DIR" -s install PREFIX="$PREFIX" SYSTEMDDIR="$SYSTEMDDIR"
 
 if [ "$DRY_SYSTEMD" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
