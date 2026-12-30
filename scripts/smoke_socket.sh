@@ -180,6 +180,12 @@ assert denied.startswith(b"err "), f"expected err for disallowed tool: {denied!r
 after = send_cmd(b"ping\n")
 assert after == b"pong\n", f"post-half-open ping failed: {after!r}"
 
+oversized = b"exec echo " + (b"X" * 4200) + b"\n"
+ltl = send_cmd(oversized)
+assert ltl == b"err line_too_long\n", f"unexpected line_too_long resp: {ltl!r}"
+post_ltl = send_cmd(b"ping\n")
+assert post_ltl == b"pong\n", f"post-line_too_long ping failed: {post_ltl!r}"
+
 print(f"smoke_socket ok: sequential=10, half-open timeout={elapsed:.2f}s")
 PY
 
