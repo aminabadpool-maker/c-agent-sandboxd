@@ -15,7 +15,7 @@ SRCS := src/main.c src/cfg.c
 TARGET := build/c-agent-sandboxd
 TEST_BIN := build/test_cfg
 
-.PHONY: all test install uninstall clean
+.PHONY: stress all test install uninstall clean
 
 all: $(TARGET)
 
@@ -41,3 +41,42 @@ uninstall:
 
 clean:
 	rm -rf build
+
+STRESS_BIN := build/stress_client
+
+$(STRESS_BIN): tests/stress_client.c | build
+	$(CC) -std=c11 -O2 -pthread -Wall -Wextra -Werror $< -o $@
+
+stress: all $(STRESS_BIN)
+	@set -euo pipefail; \
+	tmp_dir="$${TMPDIR:-/tmp}"; \
+	sock="$$tmp_dir/c-agent-sandboxd-stress-$$$$.sock"; \
+	log="$$tmp_dir/c-agent-sandboxd-stress-$$$$.log"; \
+	to_prefix="$$tmp_dir/c-agent-sandboxd-stress-topfx-$$$$"; \
+	to_sock="$$tmp_dir/c-agent-sandboxd-stress-to-$$$$.sock"; \
+	to_log="$$tmp_dir/c-agent-sandboxd-stress-to-$$$$.log"; \
+	daemon_pid=""; to_pid=""; \
+	cleanup() { \
+	  rc=$$?; \
+	  [ -n "$$to_pid" ] && kill -TERM "$$to_pid" 2>/dev/null || true; \
+	  [ -n "$$to_pid" ] && wait "$$to_pid" 2>/dev/null || true; \
+	  [ -n "$$daemon_pid" ] && kill -TERM "$$daemon_pid" 2>/dev/null || true; \
+	  [ -n "$$daemon_pid" ] && wait "$$daemon_pid" 2>/dev/null || true; \
+	  rm -rf "$$sock" "$$log" "$$to_prefix" "$$to_sock" "$$to_log"; \
+	  exit "$$rc"; \
+	}; \
+	trap cleanup EXIT; \
+	C_AGENT_SANDBOX_SOCK="$$sock" ./build/c-agent-sandboxd >"$$log" 2>&1 & daemon_pid=$$!; \
+	for _ in $$(seq 1 60); do [ -S "$$sock" ] && break; kill -0 "$$daemon_pid" 2>/dev/null || { cat "$$log" >&2; exit 1; }; sleep 0.05; done; \
+	[ -S "$$sock" ] || { echo "stress socket timeout" >&2; cat "$$log" >&2; exit 1; }; \
+	mkdir -p "$$to_prefix/bin"; \
+	printf "#!/usr/bin/env sh\nexec sleep 4\n" > "$$to_prefix/bin/pwd"; \
+	chmod +x "$$to_prefix/bin/pwd"; \
+	C_AGENT_SANDBOX_SOCK="$$to_sock" C_AGENT_TOOL_PREFIX="$$to_prefix" C_AGENT_TIMEOUT_MS=250 ./build/c-agent-sandboxd >"$$to_log" 2>&1 & to_pid=$$!; \
+	for _ in $$(seq 1 60); do [ -S "$$to_sock" ] && break; kill -0 "$$to_pid" 2>/dev/null || { cat "$$to_log" >&2; exit 1; }; sleep 0.05; done; \
+	[ -S "$$to_sock" ] || { echo "stress timeout socket failed" >&2; exit 1; }; \
+	./$(STRESS_BIN) "$$sock" "$$to_sock"; \
+	kill -TERM "$$to_pid"; wait "$$to_pid"; to_pid=""; \
+	kill -TERM "$$daemon_pid"; wait "$$daemon_pid"; daemon_pid=""; \
+	grep -q "c-agent-sandboxd stopped cleanly" "$$log"; \
+	grep -q "c-agent-sandboxd stopped cleanly" "$$to_log"
