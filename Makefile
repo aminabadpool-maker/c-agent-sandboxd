@@ -6,7 +6,7 @@ RUNTIME_LIBS := $(shell $(PKG_CONFIG) --libs c-agent-runtime 2>/dev/null)
 PREFIX ?= /usr/local
 DESTDIR ?=
 BINDIR := $(PREFIX)/bin
-SYSTEMDDIR := /etc/systemd/system
+SYSTEMDDIR ?= /etc/systemd/system
 
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -Iinclude $(RUNTIME_CFLAGS)
 LDLIBS ?= $(RUNTIME_LIBS)
