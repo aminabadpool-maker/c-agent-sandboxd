@@ -18,11 +18,19 @@ log_path="$tmp_dir/c-agent-sandboxd-smoke-$$.log"
 err_prefix="$tmp_dir/c-agent-sandboxd-errprefix-$$"
 err_sock="$tmp_dir/c-agent-sandboxd-err-$$.sock"
 err_log="$tmp_dir/c-agent-sandboxd-err-$$.log"
+to_prefix="$tmp_dir/c-agent-sandboxd-toprefix-$$"
+to_sock="$tmp_dir/c-agent-sandboxd-to-$$.sock"
+to_log="$tmp_dir/c-agent-sandboxd-to-$$.log"
 pid=""
 err_pid=""
+to_pid=""
 
 cleanup() {
   local rc=$?
+  if [ -n "$to_pid" ]; then
+    kill -TERM "$to_pid" 2>/dev/null || true
+    wait "$to_pid" 2>/dev/null || true
+  fi
   if [ -n "$err_pid" ]; then
     kill -TERM "$err_pid" 2>/dev/null || true
     wait "$err_pid" 2>/dev/null || true
@@ -31,7 +39,7 @@ cleanup() {
     kill -TERM "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   fi
-  rm -rf "$sock_path" "$log_path" "$err_prefix" "$err_sock" "$err_log"
+  rm -rf "$sock_path" "$log_path" "$err_prefix" "$err_sock" "$err_log" "$to_prefix" "$to_sock" "$to_log"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -153,6 +161,66 @@ assert after == b"pong\n", f"post-half-open ping failed: {after!r}"
 
 print(f"smoke_socket ok: sequential=10, half-open timeout={elapsed:.2f}s")
 PY
+
+# 3d. Tool execution timeout check via temporary C_AGENT_TOOL_PREFIX
+mkdir -p "$to_prefix/bin"
+cat > "$to_prefix/bin/pwd" <<'TOBIN'
+#!/usr/bin/env sh
+exec sleep 3
+TOBIN
+chmod +x "$to_prefix/bin/pwd"
+
+C_AGENT_SANDBOX_SOCK="$to_sock" C_AGENT_TOOL_PREFIX="$to_prefix" C_AGENT_TIMEOUT_MS=300 "$BIN_PATH" >"$to_log" 2>&1 &
+to_pid=$!
+
+to_ready=0
+for _ in $(seq 1 50); do
+  if [ -S "$to_sock" ]; then
+    to_ready=1
+    break
+  fi
+  if ! kill -0 "$to_pid" 2>/dev/null; then
+    cat "$to_log" >&2 || true
+    exit 1
+  fi
+  sleep 0.05
+done
+
+if [ "$to_ready" -ne 1 ]; then
+  echo "smoke_socket: timeout socket did not appear: $to_sock" >&2
+  cat "$to_log" >&2 || true
+  exit 1
+fi
+
+python3 - "$to_sock" <<'TOPY'
+import socket, sys, time
+path = sys.argv[1]
+t0 = time.monotonic()
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5.0)
+    s.connect(path)
+    s.sendall(b"exec pwd\n")
+    resp = b""
+    while True:
+        ch = s.recv(64)
+        if not ch:
+            break
+        resp += ch
+elapsed = time.monotonic() - t0
+assert resp == b"err timeout\n", f"unexpected timeout resp: {resp!r}"
+assert elapsed < 2.8, f"tool was not killed early on timeout: {elapsed:.2f}s"
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(3.0)
+    s.connect(path)
+    s.sendall(b"ping\n")
+    assert s.recv(64) == b"pong\n"
+TOPY
+
+kill -TERM "$to_pid"
+wait "$to_pid"
+to_pid=""
+
 
 # 3c. Real stderr isolation check via temporary C_AGENT_TOOL_PREFIX
 mkdir -p "$err_prefix/bin"

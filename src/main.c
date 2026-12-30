@@ -252,6 +252,7 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
     }
 
     if (pid == 0) {
+        (void)setpgid(0, 0);
         close(out_pipe[0]);
         close(err_pipe[0]);
         if (dup2(out_pipe[1], STDOUT_FILENO) < 0 || dup2(err_pipe[1], STDERR_FILENO) < 0) {
@@ -314,6 +315,8 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
     int err_eof = 0;
     int timed_out = 0;
     uint64_t elapsed_ms = 0u;
+    struct timespec t_start = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &t_start);
 
     while (!out_eof || !err_eof) {
         struct pollfd pfds[2];
@@ -336,7 +339,11 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
             nfds++;
         }
 
-        int slice_ms = 100;
+        struct timespec t_now = {0, 0};
+        clock_gettime(CLOCK_MONOTONIC, &t_now);
+        elapsed_ms = (uint64_t)(t_now.tv_sec - t_start.tv_sec) * 1000u
+                   + (uint64_t)((t_now.tv_nsec - t_start.tv_nsec) / 1000000L);
+        int slice_ms = 50;
         if (cfg->timeout_ms > 0u && elapsed_ms >= cfg->timeout_ms) {
             timed_out = 1;
             break;
@@ -397,7 +404,9 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
 
     int status = 0;
     if (timed_out) {
-        (void)kill(pid, SIGKILL);
+        if (kill(-pid, SIGKILL) != 0) {
+            (void)kill(pid, SIGKILL);
+        }
         (void)waitpid(pid, &status, 0);
         free(out);
         free(err_buf);
@@ -464,6 +473,20 @@ static void handle_client(int cfd, const c_agent_sandbox_cfg_t *cfg) {
     }
 }
 
+static uint32_t resolve_timeout_ms(void) {
+    const char *env = getenv("C_AGENT_TIMEOUT_MS");
+    if (!env || env[0] == '\0') {
+        return 5000u;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0' || v == 0ul || v > 600000ul) {
+        return 5000u;
+    }
+    return (uint32_t)v;
+}
+
 int main(void) {
     struct sigaction sa;
     sa.sa_handler = on_sig;
@@ -482,7 +505,7 @@ int main(void) {
     c_agent_sandbox_cfg_t cfg = {
         .socket_path = (sock_env && sock_env[0] != '\0') ? sock_env : "/run/c-agent-sandboxd/sock",
         .max_output_bytes = 1024u * 1024u,
-        .timeout_ms = 5000u,
+        .timeout_ms = resolve_timeout_ms(),
     };
     if (c_agent_sandboxd_validate_cfg(&cfg) != 0) {
         fprintf(stderr, "invalid config\n");
