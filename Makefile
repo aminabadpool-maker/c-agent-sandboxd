@@ -15,7 +15,7 @@ SRCS := src/main.c src/cfg.c
 TARGET := build/c-agent-sandboxd
 TEST_BIN := build/test_cfg
 
-.PHONY: stress all test install uninstall clean
+.PHONY: smoke stress all test install uninstall clean
 
 all: $(TARGET)
 
@@ -47,6 +47,30 @@ STRESS_BIN := build/stress_client
 $(STRESS_BIN): tests/stress_client.c | build
 	$(CC) -std=c11 -O2 -pthread -Wall -Wextra -Werror $< -o $@
 
+smoke: all
+	@set -euo pipefail; \
+	if [ -x ./scripts/smoke_socket.sh ]; then \
+	  C_AGENT_SANDBOX_SOCK="$${TMPDIR:-/tmp}/c-agent-sandboxd-smoke-$$$$.sock" ./scripts/smoke_socket.sh ./build/c-agent-sandboxd; \
+	  exit 0; \
+	fi; \
+	tmp_dir="$${TMPDIR:-/tmp}"; \
+	sock="$$tmp_dir/c-agent-sandboxd-smoke-$$$$.sock"; \
+	log="$$tmp_dir/c-agent-sandboxd-smoke-$$$$.log"; \
+	dpid=""; \
+	cleanup() { \
+	  rc=$$?; \
+	  [ -n "$$dpid" ] && kill -TERM "$$dpid" 2>/dev/null || true; \
+	  [ -n "$$dpid" ] && wait "$$dpid" 2>/dev/null || true; \
+	  rm -rf "$$sock" "$$log"; \
+	  exit "$$rc"; \
+	}; \
+	trap cleanup EXIT; \
+	C_AGENT_SANDBOX_SOCK="$$sock" ./build/c-agent-sandboxd >"$$log" 2>&1 & dpid=$$!; \
+	for _ in $$(seq 1 60); do [ -S "$$sock" ] && break; kill -0 "$$dpid" 2>/dev/null || { cat "$$log" >&2; exit 1; }; sleep 0.05; done; \
+	[ -S "$$sock" ] || { echo "smoke socket timeout" >&2; cat "$$log" >&2; exit 1; }; \
+	python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(2); s.connect(sys.argv[1]); s.sendall(b"ping\n"); assert s.recv(64)==b"pong\n"; s.close()' "$$sock"; \
+	kill -TERM "$$dpid"; wait "$$dpid"; dpid=""; \
+	grep -q "c-agent-sandboxd stopped cleanly" "$$log"
 stress: all $(STRESS_BIN)
 	@set -euo pipefail; \
 	tmp_dir="$${TMPDIR:-/tmp}"; \
