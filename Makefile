@@ -1,5 +1,10 @@
 CC ?= clang
-CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -Iinclude
+PKG_CONFIG ?= pkg-config
+RUNTIME_CFLAGS := $(shell $(PKG_CONFIG) --cflags c-agent-runtime 2>/dev/null)
+RUNTIME_LIBS := $(shell $(PKG_CONFIG) --libs c-agent-runtime 2>/dev/null)
+
+CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -Iinclude $(RUNTIME_CFLAGS)
+LDLIBS ?= $(RUNTIME_LIBS)
 SAN_FLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude
 SRCS := src/main.c src/cfg.c
 TARGET := build/c-agent-sandboxd
@@ -13,7 +18,7 @@ build:
 	mkdir -p build
 
 $(TARGET): $(SRCS) include/c_agent_sandboxd.h | build
-	$(CC) $(CFLAGS) $(SRCS) -o $@
+	$(CC) $(CFLAGS) $(SRCS) -o $@ $(LDLIBS)
 
 $(TEST_BIN): src/cfg.c tests/test_cfg.c include/c_agent_sandboxd.h | build
 	$(CC) $(SAN_FLAGS) src/cfg.c tests/test_cfg.c -o $@
