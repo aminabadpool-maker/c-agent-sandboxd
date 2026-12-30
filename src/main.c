@@ -439,14 +439,17 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
 static void handle_client(int cfd, const c_agent_sandbox_cfg_t *cfg) {
     set_io_timeout(cfd, 2, 0);
 
-    char buf[512];
+    char buf[4096];
     size_t used = 0;
+    int got_nl = 0;
+    int read_err = 0;
     while (used + 1u < sizeof(buf)) {
         ssize_t n = recv(cfd, buf + used, sizeof(buf) - 1u - used, 0);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            read_err = 1;
             break;
         }
         if (n == 0) {
@@ -454,8 +457,33 @@ static void handle_client(int cfd, const c_agent_sandbox_cfg_t *cfg) {
         }
         used += (size_t)n;
         if (memchr(buf, '\n', used) != NULL) {
+            got_nl = 1;
             break;
         }
+    }
+    if (read_err) {
+        return;
+    }
+    if (!got_nl && used + 1u >= sizeof(buf)) {
+        char drain[1024];
+        for (size_t drained = 0; drained < 65536u; ) {
+            ssize_t n = recv(cfd, drain, sizeof(drain), 0);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            drained += (size_t)n;
+            if (memchr(drain, '\n', (size_t)n) != NULL) {
+                break;
+            }
+        }
+        write_all(cfd, "err line_too_long\n", 18u);
+        return;
     }
     buf[used] = '\0';
 
