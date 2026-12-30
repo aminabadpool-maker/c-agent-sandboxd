@@ -106,6 +106,30 @@ finally:
 elapsed = time.monotonic() - t0
 assert elapsed >= 1.5, f"expected recv timeout (~2s), got {elapsed:.2f}s"
 
+# 3b. Tool execution allowlist & rejection checks
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(3.0)
+    s.connect(sock_path)
+    s.sendall(b"exec echo hello_sandbox\n")
+    hdr = b""
+    while not hdr.endswith(b"\n"):
+        ch = s.recv(1)
+        if not ch:
+            break
+        hdr += ch
+    assert hdr.startswith(b"ok 0 "), f"unexpected exec hdr: {hdr!r}"
+    out_len = int(hdr.decode().split()[2])
+    body = b""
+    while len(body) < out_len:
+        ch = s.recv(out_len - len(body))
+        if not ch:
+            break
+        body += ch
+    assert body == b"hello_sandbox\n", f"unexpected exec body: {body!r}"
+
+denied = send_cmd(b"exec sh -c id\n")
+assert denied.startswith(b"err "), f"expected err for disallowed tool: {denied!r}"
+
 # 4. Daemon still responsive after both half-open cases
 after = send_cmd(b"ping\n")
 assert after == b"pong\n", f"post-half-open ping failed: {after!r}"

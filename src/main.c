@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <ctype.h>
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -134,7 +136,188 @@ static void write_all(int fd, const char *buf, size_t len) {
     }
 }
 
-static void handle_client(int cfd) {
+static const char *resolve_allowed_tool(const char *name) {
+    if (strcmp(name, "echo") == 0) {
+        return "/bin/echo";
+    }
+    if (strcmp(name, "pwd") == 0) {
+        return "/bin/pwd";
+    }
+    if (strcmp(name, "uname") == 0) {
+        return "/bin/uname";
+    }
+    return NULL;
+}
+
+static int has_unsafe_arg(const char *s) {
+    if (!s || s[0] == '\0') {
+        return 1;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p < 0x20u || *p == 0x7fu) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cfg) {
+    char *argv[10];
+    int argc = 0;
+
+    char *saveptr = NULL;
+    char *tok = strtok_r(line, " \t", &saveptr);
+    while (tok != NULL) {
+        if (argc >= 9) {
+            write_all(cfd, "err too_many_args\n", 18u);
+            return;
+        }
+        if (has_unsafe_arg(tok)) {
+            write_all(cfd, "err bad_arg\n", 12u);
+            return;
+        }
+        argv[argc++] = tok;
+        tok = strtok_r(NULL, " \t", &saveptr);
+    }
+    argv[argc] = NULL;
+
+    if (argc < 2) {
+        write_all(cfd, "err missing_tool\n", 17u);
+        return;
+    }
+
+    const char *tool_path = resolve_allowed_tool(argv[1]);
+    if (!tool_path) {
+        write_all(cfd, "err unknown_tool\n", 17u);
+        return;
+    }
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        write_all(cfd, "err pipe_failed\n", 16u);
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        write_all(cfd, "err fork_failed\n", 16u);
+        return;
+    }
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        if (dup2(pipefd[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        close(pipefd[1]);
+
+        char *const child_argv[10] = {
+            (char *)tool_path,
+            (argc > 2) ? argv[2] : NULL,
+            (argc > 3) ? argv[3] : NULL,
+            (argc > 4) ? argv[4] : NULL,
+            (argc > 5) ? argv[5] : NULL,
+            (argc > 6) ? argv[6] : NULL,
+            (argc > 7) ? argv[7] : NULL,
+            (argc > 8) ? argv[8] : NULL,
+            NULL
+        };
+        execv(tool_path, child_argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+
+    size_t cap = cfg->max_output_bytes;
+    if (cap > 65536u) {
+        cap = 65536u;
+    }
+    char *out = (char *)malloc(cap + 1u);
+    if (!out) {
+        close(pipefd[0]);
+        (void)waitpid(pid, NULL, 0);
+        write_all(cfd, "err oom\n", 8u);
+        return;
+    }
+
+    size_t out_len = 0u;
+    int timed_out = 0;
+    uint64_t elapsed_ms = 0u;
+
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int slice_ms = 100;
+        if (cfg->timeout_ms > 0u && elapsed_ms >= cfg->timeout_ms) {
+            timed_out = 1;
+            break;
+        }
+        int prc = poll(&pfd, 1, slice_ms);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (prc == 0) {
+            elapsed_ms += (uint64_t)slice_ms;
+            continue;
+        }
+        if (pfd.revents & (POLLIN | POLLHUP)) {
+            char tmp[1024];
+            ssize_t n = read(pipefd[0], tmp, sizeof(tmp));
+            if (n > 0) {
+                size_t copy_n = (size_t)n;
+                if (out_len + copy_n > cap) {
+                    copy_n = (out_len < cap) ? (cap - out_len) : 0u;
+                }
+                if (copy_n > 0u) {
+                    memcpy(out + out_len, tmp, copy_n);
+                    out_len += copy_n;
+                }
+            } else if (n == 0) {
+                break;
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                break;
+            }
+        }
+    }
+
+    close(pipefd[0]);
+
+    int status = 0;
+    if (timed_out) {
+        (void)kill(pid, SIGKILL);
+        (void)waitpid(pid, &status, 0);
+        free(out);
+        write_all(cfd, "err timeout\n", 12u);
+        return;
+    }
+
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            break;
+        }
+    }
+
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    char hdr[128];
+    int hlen = snprintf(hdr, sizeof(hdr), "ok %d %zu\n", code, out_len);
+    if (hlen > 0) {
+        write_all(cfd, hdr, (size_t)hlen);
+        if (out_len > 0u) {
+            write_all(cfd, out, out_len);
+        }
+    }
+    free(out);
+}
+
+static void handle_client(int cfd, const c_agent_sandbox_cfg_t *cfg) {
     set_io_timeout(cfd, 2, 0);
 
     char buf[512];
@@ -164,6 +347,8 @@ static void handle_client(int cfd) {
 
     if (strcmp(buf, "ping") == 0) {
         write_all(cfd, "pong\n", 5u);
+    } else if (strncmp(buf, "exec ", 5) == 0 || strcmp(buf, "exec") == 0) {
+        handle_exec_cmd(cfd, buf, cfg);
     } else {
         write_all(cfd, "err\n", 4u);
     }
@@ -234,7 +419,7 @@ int main(void) {
                     perror("accept");
                     break;
                 }
-                handle_client(cfd);
+                handle_client(cfd, &cfg);
                 close(cfd);
             }
         }
