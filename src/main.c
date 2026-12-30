@@ -228,26 +228,50 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
         return;
     }
 
-    int pipefd[2];
-    if (pipe(pipefd) != 0) {
+    int out_pipe[2];
+    int err_pipe[2];
+    if (pipe(out_pipe) != 0) {
+        write_all(cfd, "err pipe_failed\n", 16u);
+        return;
+    }
+    if (pipe(err_pipe) != 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
         write_all(cfd, "err pipe_failed\n", 16u);
         return;
     }
 
     pid_t pid = fork();
     if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
         write_all(cfd, "err fork_failed\n", 16u);
         return;
     }
 
     if (pid == 0) {
-        close(pipefd[0]);
-        if (dup2(pipefd[1], STDOUT_FILENO) < 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        if (dup2(out_pipe[1], STDOUT_FILENO) < 0 || dup2(err_pipe[1], STDERR_FILENO) < 0) {
             _exit(127);
         }
-        close(pipefd[1]);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+
+        char path_env[512];
+        const char *env_prefix = getenv("C_AGENT_TOOL_PREFIX");
+        const char *prefix = (env_prefix && env_prefix[0] != '\0')
+            ? env_prefix
+            : C_AGENT_DEFAULT_TOOL_PREFIX;
+        (void)snprintf(path_env, sizeof(path_env), "PATH=%s/bin:/usr/bin:/bin", prefix);
+
+        char *const clean_envp[3] = {
+            path_env,
+            (char *)"LC_ALL=C",
+            NULL
+        };
 
         char *const child_argv[10] = {
             (char *)tool_path,
@@ -260,40 +284,64 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
             (argc > 8) ? argv[8] : NULL,
             NULL
         };
-        execv(tool_path, child_argv);
+        execve(tool_path, child_argv, clean_envp);
         _exit(127);
     }
 
-    close(pipefd[1]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
 
     size_t cap = cfg->max_output_bytes;
     if (cap > 65536u) {
         cap = 65536u;
     }
     char *out = (char *)malloc(cap + 1u);
-    if (!out) {
-        close(pipefd[0]);
+    char *err_buf = (char *)malloc(cap + 1u);
+    if (!out || !err_buf) {
+        free(out);
+        free(err_buf);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        (void)kill(pid, SIGKILL);
         (void)waitpid(pid, NULL, 0);
         write_all(cfd, "err oom\n", 8u);
         return;
     }
 
     size_t out_len = 0u;
+    size_t err_len = 0u;
+    int out_eof = 0;
+    int err_eof = 0;
     int timed_out = 0;
     uint64_t elapsed_ms = 0u;
 
-    for (;;) {
-        struct pollfd pfd;
-        pfd.fd = pipefd[0];
-        pfd.events = POLLIN;
-        pfd.revents = 0;
+    while (!out_eof || !err_eof) {
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        int out_idx = -1;
+        int err_idx = -1;
+
+        if (!out_eof) {
+            out_idx = (int)nfds;
+            pfds[nfds].fd = out_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (!err_eof) {
+            err_idx = (int)nfds;
+            pfds[nfds].fd = err_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
 
         int slice_ms = 100;
         if (cfg->timeout_ms > 0u && elapsed_ms >= cfg->timeout_ms) {
             timed_out = 1;
             break;
         }
-        int prc = poll(&pfd, 1, slice_ms);
+        int prc = poll(pfds, nfds, slice_ms);
         if (prc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -304,9 +352,10 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
             elapsed_ms += (uint64_t)slice_ms;
             continue;
         }
-        if (pfd.revents & (POLLIN | POLLHUP)) {
+
+        if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP))) {
             char tmp[1024];
-            ssize_t n = read(pipefd[0], tmp, sizeof(tmp));
+            ssize_t n = read(out_pipe[0], tmp, sizeof(tmp));
             if (n > 0) {
                 size_t copy_n = (size_t)n;
                 if (out_len + copy_n > cap) {
@@ -317,20 +366,41 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
                     out_len += copy_n;
                 }
             } else if (n == 0) {
-                break;
+                out_eof = 1;
             } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-                break;
+                out_eof = 1;
+            }
+        }
+
+        if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP))) {
+            char tmp[1024];
+            ssize_t n = read(err_pipe[0], tmp, sizeof(tmp));
+            if (n > 0) {
+                size_t copy_n = (size_t)n;
+                if (err_len + copy_n > cap) {
+                    copy_n = (err_len < cap) ? (cap - err_len) : 0u;
+                }
+                if (copy_n > 0u) {
+                    memcpy(err_buf + err_len, tmp, copy_n);
+                    err_len += copy_n;
+                }
+            } else if (n == 0) {
+                err_eof = 1;
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                err_eof = 1;
             }
         }
     }
 
-    close(pipefd[0]);
+    close(out_pipe[0]);
+    close(err_pipe[0]);
 
     int status = 0;
     if (timed_out) {
         (void)kill(pid, SIGKILL);
         (void)waitpid(pid, &status, 0);
         free(out);
+        free(err_buf);
         write_all(cfd, "err timeout\n", 12u);
         return;
     }
@@ -342,15 +412,19 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
     }
 
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-    char hdr[128];
-    int hlen = snprintf(hdr, sizeof(hdr), "ok %d %zu\n", code, out_len);
+    char hdr[160];
+    int hlen = snprintf(hdr, sizeof(hdr), "ok %d %zu %zu\n", code, out_len, err_len);
     if (hlen > 0) {
         write_all(cfd, hdr, (size_t)hlen);
         if (out_len > 0u) {
             write_all(cfd, out, out_len);
         }
+        if (err_len > 0u) {
+            write_all(cfd, err_buf, err_len);
+        }
     }
     free(out);
+    free(err_buf);
 }
 
 static void handle_client(int cfd, const c_agent_sandbox_cfg_t *cfg) {

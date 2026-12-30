@@ -118,14 +118,23 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             break
         hdr += ch
     assert hdr.startswith(b"ok 0 "), f"unexpected exec hdr: {hdr!r}"
-    out_len = int(hdr.decode().split()[2])
+    parts = hdr.decode().split()
+    out_len = int(parts[2])
+    err_len = int(parts[3]) if len(parts) > 3 else 0
     body = b""
     while len(body) < out_len:
         ch = s.recv(out_len - len(body))
         if not ch:
             break
         body += ch
+    err_body = b""
+    while len(err_body) < err_len:
+        ch = s.recv(err_len - len(err_body))
+        if not ch:
+            break
+        err_body += ch
     assert body == b"hello_sandbox\n", f"unexpected exec body: {body!r}"
+    assert err_body == b"", f"unexpected exec stderr: {err_body!r}"
 
 denied = send_cmd(b"exec sh -c id\n")
 assert denied.startswith(b"err "), f"expected err for disallowed tool: {denied!r}"
