@@ -44,7 +44,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
-C_AGENT_SANDBOX_SOCK="$sock_path" "$BIN_PATH" >"$log_path" 2>&1 &
+smoke_tool_prefix="${C_AGENT_TOOL_PREFIX:-}"
+if [ -z "$smoke_tool_prefix" ] && [ ! -x "/usr/bin/echo" ]; then
+  if [ -n "${PREFIX:-}" ] && [ -x "$PREFIX/bin/echo" ]; then
+    smoke_tool_prefix="$PREFIX"
+  elif [ -n "${TERMUX__PREFIX:-}" ] && [ -x "$TERMUX__PREFIX/bin/echo" ]; then
+    smoke_tool_prefix="$TERMUX__PREFIX"
+  else
+    echo_bin="$(which echo 2>/dev/null || true)"
+    case "$echo_bin" in
+      /*)
+        if [ -x "$echo_bin" ]; then
+          smoke_tool_prefix="$(cd "$(dirname "$echo_bin")/.." && pwd)"
+        fi
+        ;;
+    esac
+  fi
+fi
+if [ -n "$smoke_tool_prefix" ]; then
+  C_AGENT_SANDBOX_SOCK="$sock_path" C_AGENT_TOOL_PREFIX="$smoke_tool_prefix" "$BIN_PATH" >"$log_path" 2>&1 &
+else
+  C_AGENT_SANDBOX_SOCK="$sock_path" "$BIN_PATH" >"$log_path" 2>&1 &
+fi
 pid=$!
 
 ready=0

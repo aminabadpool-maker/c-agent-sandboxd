@@ -171,7 +171,26 @@ if [ "${RUN_HEAVY_STRESS:-0}" -eq 1 ]; then
 sleep 4
 P
   chmod +x "$pfx/bin/pwd"
-  C_AGENT_SANDBOX_SOCK="$sock" C_AGENT_TIMEOUT_MS=3000 "$SANDBOXD_DIR/build/c-agent-sandboxd" >"$log" 2>&1 &
+  stress_tool_prefix="${C_AGENT_TOOL_PREFIX:-}"
+  if [ -z "$stress_tool_prefix" ] && [ ! -x "/usr/bin/echo" ]; then
+    if [ -n "${TERMUX__PREFIX:-}" ] && [ -x "$TERMUX__PREFIX/bin/echo" ]; then
+      stress_tool_prefix="$TERMUX__PREFIX"
+    else
+      echo_bin="$(which echo 2>/dev/null || true)"
+      case "$echo_bin" in
+        /*)
+          if [ -x "$echo_bin" ]; then
+            stress_tool_prefix="$(cd "$(dirname "$echo_bin")/.." && pwd)"
+          fi
+          ;;
+      esac
+    fi
+  fi
+  if [ -n "$stress_tool_prefix" ]; then
+    C_AGENT_SANDBOX_SOCK="$sock" C_AGENT_TOOL_PREFIX="$stress_tool_prefix" C_AGENT_TIMEOUT_MS=3000 "$SANDBOXD_DIR/build/c-agent-sandboxd" >"$log" 2>&1 &
+  else
+    C_AGENT_SANDBOX_SOCK="$sock" C_AGENT_TIMEOUT_MS=3000 "$SANDBOXD_DIR/build/c-agent-sandboxd" >"$log" 2>&1 &
+  fi
   dpid=$!
   for _ in $(seq 1 60); do [ -S "$sock" ] && break; sleep 0.05; done
   C_AGENT_SANDBOX_SOCK="$to_sock" C_AGENT_TOOL_PREFIX="$pfx" C_AGENT_TIMEOUT_MS=250 "$SANDBOXD_DIR/build/c-agent-sandboxd" >"$to_log" 2>&1 &

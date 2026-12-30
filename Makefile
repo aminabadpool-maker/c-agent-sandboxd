@@ -1,7 +1,7 @@
 CC ?= clang
 PKG_CONFIG ?= pkg-config
-RUNTIME_CFLAGS := $(shell $(PKG_CONFIG) --cflags c-agent-runtime 2>/dev/null)
-RUNTIME_LIBS := $(shell $(PKG_CONFIG) --libs c-agent-runtime 2>/dev/null)
+RUNTIME_CFLAGS = $(shell PKG_CONFIG_PATH="$(PKG_CONFIG_PATH)" $(PKG_CONFIG) --cflags c-agent-runtime 2>/dev/null)
+RUNTIME_LIBS = $(shell PKG_CONFIG_PATH="$(PKG_CONFIG_PATH)" $(PKG_CONFIG) --libs c-agent-runtime 2>/dev/null)
 
 PREFIX ?= /usr/local
 DESTDIR ?=
