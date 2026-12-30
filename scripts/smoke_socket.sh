@@ -15,15 +15,23 @@ tmp_dir="${TMPDIR:-/tmp}"
 mkdir -p "$tmp_dir"
 sock_path="$tmp_dir/c-agent-sandboxd-smoke-$$.sock"
 log_path="$tmp_dir/c-agent-sandboxd-smoke-$$.log"
+err_prefix="$tmp_dir/c-agent-sandboxd-errprefix-$$"
+err_sock="$tmp_dir/c-agent-sandboxd-err-$$.sock"
+err_log="$tmp_dir/c-agent-sandboxd-err-$$.log"
 pid=""
+err_pid=""
 
 cleanup() {
   local rc=$?
+  if [ -n "$err_pid" ]; then
+    kill -TERM "$err_pid" 2>/dev/null || true
+    wait "$err_pid" 2>/dev/null || true
+  fi
   if [ -n "$pid" ]; then
     kill -TERM "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   fi
-  rm -f "$sock_path" "$log_path"
+  rm -rf "$sock_path" "$log_path" "$err_prefix" "$err_sock" "$err_log"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -145,6 +153,78 @@ assert after == b"pong\n", f"post-half-open ping failed: {after!r}"
 
 print(f"smoke_socket ok: sequential=10, half-open timeout={elapsed:.2f}s")
 PY
+
+# 3c. Real stderr isolation check via temporary C_AGENT_TOOL_PREFIX
+mkdir -p "$err_prefix/bin"
+cat > "$err_prefix/bin/uname" <<'ERRBIN'
+#!/usr/bin/env sh
+printf "err_from_tool\n" >&2
+printf "out_from_tool\n"
+exit 2
+ERRBIN
+chmod +x "$err_prefix/bin/uname"
+
+C_AGENT_SANDBOX_SOCK="$err_sock" C_AGENT_TOOL_PREFIX="$err_prefix" "$BIN_PATH" >"$err_log" 2>&1 &
+err_pid=$!
+
+err_ready=0
+for _ in $(seq 1 50); do
+  if [ -S "$err_sock" ]; then
+    err_ready=1
+    break
+  fi
+  if ! kill -0 "$err_pid" 2>/dev/null; then
+    cat "$err_log" >&2 || true
+    exit 1
+  fi
+  sleep 0.05
+done
+
+if [ "$err_ready" -ne 1 ]; then
+  echo "smoke_socket: err socket did not appear: $err_sock" >&2
+  cat "$err_log" >&2 || true
+  exit 1
+fi
+
+python3 - "$err_sock" <<'ERRPY'
+import socket, sys
+path = sys.argv[1]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(3.0)
+    s.connect(path)
+    s.sendall(b"exec uname\n")
+    hdr = b""
+    while not hdr.endswith(b"\n"):
+        ch = s.recv(1)
+        if not ch:
+            break
+        hdr += ch
+    parts = hdr.decode().split()
+    assert len(parts) == 4 and parts[0] == "ok", f"unexpected err hdr: {hdr!r}"
+    code = int(parts[1])
+    out_len = int(parts[2])
+    err_len = int(parts[3])
+    assert code == 2, f"unexpected exit code: {code}"
+    assert out_len > 0 and err_len > 0, f"expected out_len>0 and err_len>0: {parts}"
+    out_body = b""
+    while len(out_body) < out_len:
+        ch = s.recv(out_len - len(out_body))
+        if not ch:
+            break
+        out_body += ch
+    err_body = b""
+    while len(err_body) < err_len:
+        ch = s.recv(err_len - len(err_body))
+        if not ch:
+            break
+        err_body += ch
+    assert out_body == b"out_from_tool\n", f"unexpected out_body: {out_body!r}"
+    assert err_body == b"err_from_tool\n", f"unexpected err_body: {err_body!r}"
+ERRPY
+
+kill -TERM "$err_pid"
+wait "$err_pid"
+err_pid=""
 
 kill -TERM "$pid"
 wait "$pid"
