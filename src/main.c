@@ -1,5 +1,7 @@
 #include "c_agent_sandboxd.h"
 #include <errno.h>
+#include <stddef.h>
+#include <fcntl.h>
 #include <libgen.h>
 #include <poll.h>
 #include <signal.h>
@@ -7,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -101,7 +104,69 @@ static int bind_unix_socket(const char *path) {
         return -1;
     }
 
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
     return fd;
+}
+
+static void set_io_timeout(int fd, long sec, long usec) {
+    struct timeval tv;
+    tv.tv_sec = sec;
+    tv.tv_usec = usec;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static void write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, buf + off, len - off, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        off += (size_t)n;
+    }
+}
+
+static void handle_client(int cfd) {
+    set_io_timeout(cfd, 2, 0);
+
+    char buf[512];
+    size_t used = 0;
+    while (used + 1u < sizeof(buf)) {
+        ssize_t n = recv(cfd, buf + used, sizeof(buf) - 1u - used, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        used += (size_t)n;
+        if (memchr(buf, '\n', used) != NULL) {
+            break;
+        }
+    }
+    buf[used] = '\0';
+
+    while (used > 0u && (buf[used - 1u] == '\n' || buf[used - 1u] == '\r' ||
+                       buf[used - 1u] == ' ' || buf[used - 1u] == '\t')) {
+        buf[--used] = '\0';
+    }
+
+    if (strcmp(buf, "ping") == 0) {
+        write_all(cfd, "pong\n", 5u);
+    } else {
+        write_all(cfd, "err\n", 4u);
+    }
 }
 
 int main(void) {
@@ -111,6 +176,12 @@ int main(void) {
     sa.sa_flags = 0;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+
+    struct sigaction sa_ign;
+    sa_ign.sa_handler = SIG_IGN;
+    sigemptyset(&sa_ign.sa_mask);
+    sa_ign.sa_flags = 0;
+    sigaction(SIGPIPE, &sa_ign, NULL);
 
     const char *sock_env = getenv("C_AGENT_SANDBOX_SOCK");
     c_agent_sandbox_cfg_t cfg = {
@@ -139,10 +210,33 @@ int main(void) {
         pfd.revents = 0;
 
         int rc = poll(&pfd, 1, 1000);
-        if (rc < 0 && errno != EINTR) {
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             perror("poll");
             cleanup_socket(sock_fd, cfg.socket_path);
             return 1;
+        }
+        if (rc == 0) {
+            continue;
+        }
+        if (pfd.revents & POLLIN) {
+            for (;;) {
+                int cfd = accept(sock_fd, NULL, NULL);
+                if (cfd < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    perror("accept");
+                    break;
+                }
+                handle_client(cfd);
+                close(cfd);
+            }
         }
     }
 
