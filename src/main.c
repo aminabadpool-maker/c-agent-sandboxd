@@ -151,38 +151,40 @@ static int pick_tool_path(const char *prefix, const char *tool, char *out, size_
     return access(out, X_OK) == 0;
 }
 
-static const char *resolve_allowed_tool(const char *name) {
-    static char resolved[512];
+static int resolve_allowed_tool(const char *name, char *out, size_t out_cap) {
+    if (!name || !out || out_cap == 0u) {
+        return 0;
+    }
 
     if (strcmp(name, "echo") != 0 &&
         strcmp(name, "pwd") != 0 &&
         strcmp(name, "uname") != 0) {
-        return NULL;
+        return 0;
     }
 
     const char *env_prefix = getenv("C_AGENT_TOOL_PREFIX");
-    if (pick_tool_path(env_prefix, name, resolved, sizeof(resolved))) {
-        return resolved;
+    if (pick_tool_path(env_prefix, name, out, out_cap)) {
+        return 1;
     }
 
-    if (pick_tool_path(C_AGENT_DEFAULT_TOOL_PREFIX, name, resolved, sizeof(resolved))) {
-        return resolved;
+    if (pick_tool_path(C_AGENT_DEFAULT_TOOL_PREFIX, name, out, out_cap)) {
+        return 1;
     }
 
     const char *sys_prefix = getenv("PREFIX");
-    if (pick_tool_path(sys_prefix, name, resolved, sizeof(resolved))) {
-        return resolved;
+    if (pick_tool_path(sys_prefix, name, out, out_cap)) {
+        return 1;
     }
 
-    if (pick_tool_path("/usr", name, resolved, sizeof(resolved))) {
-        return resolved;
+    if (pick_tool_path("/usr", name, out, out_cap)) {
+        return 1;
     }
 
-    if (pick_tool_path("", name, resolved, sizeof(resolved))) {
-        return resolved;
+    if (pick_tool_path("", name, out, out_cap)) {
+        return 1;
     }
 
-    return NULL;
+    return 0;
 }
 
 static int has_unsafe_arg(const char *s) {
@@ -222,8 +224,8 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
         return;
     }
 
-    const char *tool_path = resolve_allowed_tool(argv[1]);
-    if (!tool_path) {
+    char tool_path[512];
+    if (!resolve_allowed_tool(argv[1], tool_path, sizeof(tool_path))) {
         write_all(cfd, "err unknown_tool\n", 17u);
         return;
     }
@@ -240,6 +242,13 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
         write_all(cfd, "err pipe_failed\n", 16u);
         return;
     }
+
+    const char *env_prefix = getenv("C_AGENT_TOOL_PREFIX");
+    char prefix_buf[256];
+    const char *src_prefix = (env_prefix && env_prefix[0] != '\0')
+        ? env_prefix
+        : C_AGENT_DEFAULT_TOOL_PREFIX;
+    (void)snprintf(prefix_buf, sizeof(prefix_buf), "%s", src_prefix);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -262,11 +271,7 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
         close(err_pipe[1]);
 
         char path_env[512];
-        const char *env_prefix = getenv("C_AGENT_TOOL_PREFIX");
-        const char *prefix = (env_prefix && env_prefix[0] != '\0')
-            ? env_prefix
-            : C_AGENT_DEFAULT_TOOL_PREFIX;
-        (void)snprintf(path_env, sizeof(path_env), "PATH=%s/bin:/usr/bin:/bin", prefix);
+        (void)snprintf(path_env, sizeof(path_env), "PATH=%s/bin:/usr/bin:/bin", prefix_buf);
 
         char *const clean_envp[3] = {
             path_env,
@@ -407,7 +412,11 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
         if (kill(-pid, SIGKILL) != 0) {
             (void)kill(pid, SIGKILL);
         }
-        (void)waitpid(pid, &status, 0);
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) {
+                break;
+            }
+        }
         free(out);
         free(err_buf);
         write_all(cfd, "err timeout\n", 12u);
