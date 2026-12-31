@@ -100,7 +100,7 @@ static int bind_unix_socket(const char *path) {
         return -1;
     }
 
-    if (listen(fd, 16) != 0) {
+    if (listen(fd, 128) != 0) {
         perror("listen");
         cleanup_socket(fd, path);
         return -1;
@@ -439,65 +439,98 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
 static void handle_client(int cfd, const c_agent_sandbox_cfg_t *cfg) {
     set_io_timeout(cfd, 2, 0);
 
-    char buf[4096];
-    size_t used = 0;
-    int got_nl = 0;
-    int read_err = 0;
-    while (used + 1u < sizeof(buf)) {
-        ssize_t n = recv(cfd, buf + used, sizeof(buf) - 1u - used, 0);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
+    char rbuf[8192];
+    size_t rlen = 0u;
+    size_t rpos = 0u;
+    int eof = 0;
+
+    for (;;) {
+        char line[4096];
+        size_t used = 0u;
+        int got_nl = 0;
+        int too_long = 0;
+        int read_err = 0;
+
+        for (;;) {
+            if (rpos < rlen) {
+                char *nl = memchr(rbuf + rpos, '\n', rlen - rpos);
+                size_t chunk = (nl != NULL) ? (size_t)((nl - (rbuf + rpos)) + 1) : (rlen - rpos);
+
+                if (!too_long) {
+                    size_t cap = (sizeof(line) - 1u > used) ? (sizeof(line) - 1u - used) : 0u;
+                    size_t copy_n = (chunk < cap) ? chunk : cap;
+                    if (copy_n > 0u) {
+                        memcpy(line + used, rbuf + rpos, copy_n);
+                        used += copy_n;
+                    }
+                    if (nl == NULL && used + 1u >= sizeof(line)) {
+                        too_long = 1;
+                    }
+                }
+
+                rpos += chunk;
+                if (rpos == rlen) {
+                    rlen = 0u;
+                    rpos = 0u;
+                }
+
+                if (nl != NULL) {
+                    got_nl = 1;
+                    break;
+                }
+                if (too_long) {
+                    continue;
+                }
             }
-            read_err = 1;
-            break;
-        }
-        if (n == 0) {
-            break;
-        }
-        used += (size_t)n;
-        if (memchr(buf, '\n', used) != NULL) {
-            got_nl = 1;
-            break;
-        }
-    }
-    if (read_err) {
-        return;
-    }
-    if (!got_nl && used + 1u >= sizeof(buf)) {
-        char drain[1024];
-        for (size_t drained = 0; drained < 65536u; ) {
-            ssize_t n = recv(cfd, drain, sizeof(drain), 0);
+
+            if (eof) {
+                break;
+            }
+
+            ssize_t n = recv(cfd, rbuf + rlen, sizeof(rbuf) - rlen, 0);
             if (n < 0) {
                 if (errno == EINTR) {
                     continue;
                 }
+                read_err = 1;
                 break;
             }
             if (n == 0) {
+                eof = 1;
                 break;
             }
-            drained += (size_t)n;
-            if (memchr(drain, '\n', (size_t)n) != NULL) {
-                break;
-            }
+            rlen += (size_t)n;
         }
-        write_all(cfd, "err line_too_long\n", 18u);
-        return;
-    }
-    buf[used] = '\0';
 
-    while (used > 0u && (buf[used - 1u] == '\n' || buf[used - 1u] == '\r' ||
-                       buf[used - 1u] == ' ' || buf[used - 1u] == '\t')) {
-        buf[--used] = '\0';
-    }
+        if (read_err) {
+            return;
+        }
 
-    if (strcmp(buf, "ping") == 0) {
-        write_all(cfd, "pong\n", 5u);
-    } else if (strncmp(buf, "exec ", 5) == 0 || strcmp(buf, "exec") == 0) {
-        handle_exec_cmd(cfd, buf, cfg);
-    } else {
-        write_all(cfd, "err\n", 4u);
+        if (too_long) {
+            write_all(cfd, "err line_too_long\n", 18u);
+            if (!got_nl && eof) {
+                return;
+            }
+            continue;
+        }
+
+        if (!got_nl && used == 0u) {
+            return;
+        }
+
+        line[used] = '\0';
+        while (used > 0u && (line[used - 1u] == '\n' || line[used - 1u] == '\r' ||
+                           line[used - 1u] == ' ' || line[used - 1u] == '\t')) {
+            line[--used] = '\0';
+        }
+
+        if (strcmp(line, "ping") == 0) {
+            write_all(cfd, "pong\n", 5u);
+        } else if (strncmp(line, "exec ", 5) == 0 || strcmp(line, "exec") == 0) {
+            handle_exec_cmd(cfd, line, cfg);
+        } else {
+            write_all(cfd, "err\n", 4u);
+        }
     }
 }
 
