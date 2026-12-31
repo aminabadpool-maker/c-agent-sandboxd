@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -149,6 +150,45 @@ static int pick_tool_path(const char *prefix, const char *tool, char *out, size_
         return 0;
     }
     return access(out, X_OK) == 0;
+}
+
+
+static int sandbox_verify_exec_target(const char *path) {
+    struct stat st;
+    if (!path || path[0] == '\0') {
+        return -1;
+    }
+    if (stat(path, &st) != 0) {
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        errno = EACCES;
+        return -1;
+    }
+    if (access(path, X_OK) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void sandbox_apply_child_rlimits(void) {
+    struct rlimit rl;
+
+    rl.rlim_cur = 5;
+    rl.rlim_max = 5;
+    (void)setrlimit(RLIMIT_CPU, &rl);
+
+    rl.rlim_cur = 1024ULL * 1024ULL * 64ULL;
+    rl.rlim_max = 1024ULL * 1024ULL * 64ULL;
+    (void)setrlimit(RLIMIT_FSIZE, &rl);
+
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        rlim_t target = (rl.rlim_max > 0 && rl.rlim_max < 256) ? rl.rlim_max : 256;
+        if (rl.rlim_cur > target) {
+            rl.rlim_cur = target;
+            (void)setrlimit(RLIMIT_NOFILE, &rl);
+        }
+    }
 }
 
 static int resolve_allowed_tool(const char *name, char *out, size_t out_cap) {
@@ -290,6 +330,10 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
             (argc > 8) ? argv[8] : NULL,
             NULL
         };
+        if (sandbox_verify_exec_target(tool_path) != 0) {
+            _exit(126);
+        }
+        sandbox_apply_child_rlimits();
         execve(tool_path, child_argv, clean_envp);
         _exit(127);
     }
