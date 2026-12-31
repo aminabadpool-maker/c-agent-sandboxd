@@ -54,6 +54,7 @@ count_children_and_zombies() {
 
 C_AGENT_SANDBOX_SOCK="$SOCK_PATH" \
 C_AGENT_TOOL_PREFIX="$TMP_DIR" \
+C_AGENT_ALLOWED_PREFIXES="$TOOL_BIN_DIR" \
 C_AGENT_TIMEOUT_MS=500 \
 "$BIN" >"$TMP_DIR/out.log" 2>"$TMP_DIR/err.log" &
 DAEMON_PID="$!"

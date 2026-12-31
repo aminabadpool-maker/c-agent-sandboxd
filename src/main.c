@@ -1,5 +1,6 @@
 #include "c_agent_sandboxd.h"
 #include <errno.h>
+#include <limits.h>
 #include <stddef.h>
 #include <fcntl.h>
 #include <libgen.h>
@@ -153,41 +154,86 @@ static int pick_tool_path(const char *prefix, const char *tool, char *out, size_
 }
 
 
+static int sandbox_prefix_allowed(const char *resolved) {
+    const char *allow = getenv("C_AGENT_ALLOWED_PREFIXES");
+    const char *fallback = "/data/data/com.termux/files/usr/bin:/system/bin:/vendor/bin:/usr/bin:/bin";
+    const char *list = (allow && allow[0] != '\0') ? allow : fallback;
+    size_t rlen = strlen(resolved);
+
+    const char *cur = list;
+    while (*cur) {
+        const char *sep = strchr(cur, ':');
+        size_t plen = sep ? (size_t)(sep - cur) : strlen(cur);
+        if (plen > 0 && rlen >= plen && strncmp(resolved, cur, plen) == 0) {
+            if (resolved[plen] == '\0' || resolved[plen] == '/' || cur[plen - 1] == '/') {
+                return 1;
+            }
+        }
+        if (!sep) break;
+        cur = sep + 1;
+    }
+    return 0;
+}
+
 static int sandbox_verify_exec_target(const char *path) {
+    char resolved[PATH_MAX];
     struct stat st;
     if (!path || path[0] == '\0') {
+        errno = EINVAL;
         return -1;
     }
-    if (stat(path, &st) != 0) {
+    if (realpath(path, resolved) == NULL) {
+        return -1;
+    }
+    if (!sandbox_prefix_allowed(resolved)) {
+        errno = EACCES;
+        return -1;
+    }
+    if (stat(resolved, &st) != 0) {
         return -1;
     }
     if (!S_ISREG(st.st_mode)) {
         errno = EACCES;
         return -1;
     }
-    if (access(path, X_OK) != 0) {
+    if (access(resolved, X_OK) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int sandbox_set_rlimit_soft(int res, rlim_t soft_val) {
+    struct rlimit cur;
+    if (getrlimit(res, &cur) != 0) {
+        return -1;
+    }
+    struct rlimit next = cur;
+    if (next.rlim_max != RLIM_INFINITY && soft_val > next.rlim_max) {
+        soft_val = next.rlim_max;
+    }
+    next.rlim_cur = soft_val;
+    if (setrlimit(res, &next) != 0) {
+        if (errno == EPERM) {
+            return 0;
+        }
         return -1;
     }
     return 0;
 }
 
 static void sandbox_apply_child_rlimits(void) {
-    struct rlimit rl;
-
-    rl.rlim_cur = 5;
-    rl.rlim_max = 5;
-    (void)setrlimit(RLIMIT_CPU, &rl);
-
-    rl.rlim_cur = 1024ULL * 1024ULL * 64ULL;
-    rl.rlim_max = 1024ULL * 1024ULL * 64ULL;
-    (void)setrlimit(RLIMIT_FSIZE, &rl);
-
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-        rlim_t target = (rl.rlim_max > 0 && rl.rlim_max < 256) ? rl.rlim_max : 256;
-        if (rl.rlim_cur > target) {
-            rl.rlim_cur = target;
-            (void)setrlimit(RLIMIT_NOFILE, &rl);
-        }
+    struct rlimit core_rl = { 0, 0 };
+    if (setrlimit(RLIMIT_CORE, &core_rl) != 0 && errno != EPERM) {
+        _exit(126);
+    }
+    if (sandbox_set_rlimit_soft(RLIMIT_CPU, 5) != 0) {
+        _exit(126);
+    }
+    if (sandbox_set_rlimit_soft(RLIMIT_FSIZE, 64ULL * 1024ULL * 1024ULL) != 0) {
+        _exit(126);
+    }
+    if (sandbox_set_rlimit_soft(RLIMIT_NOFILE, 256) != 0) {
+        _exit(126);
     }
 }
 
