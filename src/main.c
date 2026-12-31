@@ -1,4 +1,6 @@
 #include "c_agent_sandboxd.h"
+#include <sys/syscall.h>
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stddef.h>
@@ -173,6 +175,113 @@ static int sandbox_prefix_allowed(const char *resolved) {
         cur = sep + 1;
     }
     return 0;
+}
+
+
+static int sandbox_fd_in_keep(int fd, const int *keep, size_t keep_len) {
+    for (size_t i = 0; i < keep_len; i++) {
+        if (keep[i] == fd) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int sandbox_close_fds_via_proc(const int *keep, size_t keep_len) {
+    int dir_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+        return -1;
+    }
+
+#ifdef SYS_getdents64
+    unsigned char buf[4096];
+    for (;;) {
+        long nread = syscall(SYS_getdents64, dir_fd, buf, sizeof(buf));
+        if (nread < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(dir_fd);
+            return -1;
+        }
+        if (nread == 0) {
+            break;
+        }
+        long pos = 0;
+        while (pos < nread) {
+            struct linux_dirent64 {
+                unsigned long long d_ino;
+                long long d_off;
+                unsigned short d_reclen;
+                unsigned char d_type;
+                char d_name[];
+            };
+            const struct linux_dirent64 *d = (const struct linux_dirent64 *)(buf + pos);
+            if (d->d_name[0] != '.' ||
+                (d->d_name[1] != '\0' && (d->d_name[1] != '.' || d->d_name[2] != '\0'))) {
+                char *end = NULL;
+                errno = 0;
+                long fd_val = strtol(d->d_name, &end, 10);
+                if (errno == 0 && end && *end == '\0' && fd_val >= 0 && fd_val <= INT_MAX) {
+                    int fd = (int)fd_val;
+                    if (fd != dir_fd && !sandbox_fd_in_keep(fd, keep, keep_len)) {
+                        int rc;
+                        do {
+                            rc = close(fd);
+                        } while (rc < 0 && errno == EINTR);
+                    }
+                }
+            }
+            pos += d->d_reclen;
+        }
+    }
+    close(dir_fd);
+    return 0;
+#else
+    close(dir_fd);
+    return -1;
+#endif
+}
+
+static void sandbox_close_inherited_fds(const int *keep, size_t keep_len) {
+#if defined(SYS_close_range)
+    int has_high_keep = 0;
+    for (size_t i = 0; i < keep_len; i++) {
+        if (keep[i] > 2) {
+            has_high_keep = 1;
+            break;
+        }
+    }
+    if (!has_high_keep) {
+        long r = syscall(SYS_close_range, 3u, ~0u, 0u);
+        if (r == 0) {
+            return;
+        }
+    }
+#endif
+
+    if (sandbox_close_fds_via_proc(keep, keep_len) == 0) {
+        return;
+    }
+
+    struct rlimit rl;
+    int max_fd = 1024;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY) {
+        if (rl.rlim_max > 0 && rl.rlim_max < 65536) {
+            max_fd = (int)rl.rlim_max;
+        } else {
+            max_fd = 4096;
+        }
+    }
+
+    for (int fd = 3; fd < max_fd; fd++) {
+        if (!sandbox_fd_in_keep(fd, keep, keep_len)) {
+            int rc;
+            do {
+                rc = close(fd);
+            } while (rc < 0 && errno == EINTR);
+        }
+    }
 }
 
 static int sandbox_verify_exec_target(const char *path) {
@@ -376,6 +485,8 @@ static void handle_exec_cmd(int cfd, char *line, const c_agent_sandbox_cfg_t *cf
             (argc > 8) ? argv[8] : NULL,
             NULL
         };
+        const int sandbox_keep_fds[3] = { 0, 1, 2 };
+        sandbox_close_inherited_fds(sandbox_keep_fds, 3u);
         if (sandbox_verify_exec_target(tool_path) != 0) {
             _exit(126);
         }
